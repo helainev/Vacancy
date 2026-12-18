@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """
+
 Парсер удалённых вакансий (DS, ML, Python) по нескольким источникам:
 - HeadHunter (api.hh.ru)
 - Работа России (opendata.trudvsem.ru)
