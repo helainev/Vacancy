@@ -9,3 +9,7 @@ wheels/
 # Virtual environments
 .venv
 *.key
+*.log
+*.json*
+vacancies.db
+tailored_resumes
