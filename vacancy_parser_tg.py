@@ -1,25 +1,23 @@
 #!/usr/bin/env python3
 """
 Парсер удалённых вакансий (DS, ML, Python) по нескольким источникам:
-- HeadHunter (api.hh.ru — исправленный User-Agent без HTTPAdapter конфликтов и опциональный HH_TOKEN)
-- Работа России (opendata.trudvsem.ru с увеличенным таймаутом и ретраями)
+- HeadHunter (api.hh.ru + поддержка HH_TOKEN / hh.key)
+- Работа России (opendata.trudvsem.ru)
 - Remote OK (remoteok.com/api)
 - Хабр Карьера (RSS)
 - Python.org Jobs (RSS)
 - We Work Remotely (RSS)
 
 Функции:
+- Фильтр недоступных локаций и визовых ограничений (US citizen, W-2, East Coast-based, on-site и т.д.)
 - Флаг --no-tg: сбор вакансий в vacancies.db и vacancies_requirements.jsonl без отправки в Telegram
-- Флаг --reset-db: очистка базы перед запуском для полной пересборки JSONL
+- Флаг --reset-db: очистка базы перед запуском
 - Флаг --test-tg: проверка отправки тестового сообщения в Telegram
-- Логирование одновременно в консоль и в файл parser.log
-- Сохранение полных описаний и требований вакансий в vacancies_requirements.jsonl
-- Чтение telegram_bot_token, telegram_chat_id, telegram_url из файла tg.key (3 строки)
 
+uv run python vacancy_parser_tg.py --reset-db --no-tg
 python3 vacancy_parser_tg.py --test-tg
 python3 vacancy_parser_tg.py --test-tg --test-msg "Проверка связи с ботом"
 python3 vacancy_parser_tg.py --reset-db --no-tg
-
 """
 
 import argparse
@@ -45,9 +43,6 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-# ==============================================================================
-# КОНФИГУРАЦИЯ И ПУТИ ФАЙЛОВ
-# ==============================================================================
 BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = BASE_DIR / "parser.log"
 REQUIREMENTS_FILE = BASE_DIR / "vacancies_requirements.jsonl"
@@ -88,10 +83,7 @@ class Config:
 
     def _load_tg_key(self) -> None:
         if not self.key_file.exists():
-            logger.warning(
-                "Файл %s не найден. Отправка в Telegram отключена.",
-                self.key_file,
-            )
+            logger.warning("Файл %s не найден. Отправка в Telegram отключена.", self.key_file)
             return
 
         lines = [
@@ -183,6 +175,30 @@ EXCLUDE_KEYWORDS = (
     "recruiter",
 )
 
+# Стоп-фразы в описании/требованиях, означающие жёсткую привязку к другой стране, гражданству или офису
+INELIGIBLE_LOCATION_MARKERS = (
+    "us citizen",
+    "u.s. citizen",
+    "citizenship required",
+    "security clearance",
+    "work on a w-2",
+    "w-2 basis",
+    "w2 only",
+    "authorized to work in the us",
+    "authorized to work in the united states",
+    "east coast-based",
+    "west coast-based",
+    "us only",
+    "usa only",
+    "must be located in the us",
+    "must reside in the us",
+    "based in the usa or latam",
+    "on-site, 6-month internship",
+    "on-site in hyderabad",
+    "in-person interviews are required",
+    "barcelona-based",
+)
+
 
 @dataclass
 class Vacancy:
@@ -263,7 +279,6 @@ class VacancyStorage:
 
 
 def save_vacancy_requirements(vacancy: Vacancy, file_path: Path = REQUIREMENTS_FILE) -> None:
-    """Сохраняет структурированные данные и требования вакансии в JSONL для автогенерации резюме."""
     record = {
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "uid": vacancy.uid,
@@ -346,13 +361,23 @@ class TelegramNotifier:
 
 
 # ==============================================================================
-# ФИЛЬТРАЦИЯ И ОЧИСТКА ТЕКСТА
+# ФИЛЬТРАЦИЯ ПО СТЕКУ И ДОСТУПНОСТИ ЛОКАЦИИ
 # ==============================================================================
 def is_relevant(title: str) -> bool:
     title_lower = title.lower()
     if any(bad in title_lower for bad in EXCLUDE_KEYWORDS):
         return False
     return any(good in title_lower for good in TITLE_KEYWORDS)
+
+
+def is_location_eligible(title: str, location: str, description: str) -> bool:
+    """Отсекает вакансии с требованием гражданства США, W-2, релокации или работы в офисе другой страны."""
+    combined = f"{title} {location} {description}".lower()
+    for marker in INELIGIBLE_LOCATION_MARKERS:
+        if marker in combined:
+            logger.info("Отсеяно по фильтру локации ('%s'): %s", marker, title)
+            return False
+    return True
 
 
 def clean_html(raw_html: str) -> str:
@@ -377,12 +402,8 @@ def extract_requirements_block(text: str) -> str:
 # ПАРСЕРЫ ИСТОЧНИКОВ
 # ==============================================================================
 def fetch_hh() -> List[Vacancy]:
-    """1. HeadHunter API (api.hh.ru) — чистый запрос с HH-User-Agent и диагностикой ответа."""
     results: List[Vacancy] = []
     queries = ("Python", "Data Scientist", "Machine Learning")
-
-    # HH API требует строго валидный HH-User-Agent формата AppName/Version (email)
-    # Использовать отдельный requests.get без смешанных браузерных заголовков сессии
     headers = {
         "HH-User-Agent": "VacancyParser/1.0 (polmast2@gmail.com)",
         "User-Agent": "VacancyParser/1.0 (polmast2@gmail.com)",
@@ -422,6 +443,10 @@ def fetch_hh() -> List[Vacancy]:
                 snippet = item.get("snippet") or {}
                 req_text = clean_html(snippet.get("requirement", ""))
                 resp_text = clean_html(snippet.get("responsibility", ""))
+                full_desc = f"Требования: {req_text}\nОбязанности: {resp_text}".strip()
+
+                if not is_location_eligible(title, "Удалённо", full_desc):
+                    continue
 
                 sal = item.get("salary")
                 salary_str = "Не указана"
@@ -445,7 +470,7 @@ def fetch_hh() -> List[Vacancy]:
                         salary=salary_str,
                         location="Удалённо (РФ/СНГ)",
                         requirements=req_text,
-                        description=f"Требования: {req_text}\nОбязанности: {resp_text}".strip(),
+                        description=full_desc,
                     )
                 )
             time.sleep(0.4)
@@ -456,7 +481,6 @@ def fetch_hh() -> List[Vacancy]:
 
 
 def fetch_trudvsem() -> List[Vacancy]:
-    """2. Работа России (opendata.trudvsem.ru) — открытый REST API без ключа."""
     results: List[Vacancy] = []
     for kw in ("Python", "Data Scientist", "Machine Learning"):
         try:
@@ -479,6 +503,9 @@ def fetch_trudvsem() -> List[Vacancy]:
                 url = v.get("vac_url", "")
                 duty = clean_html(str(v.get("duty", "")))
                 qual = clean_html(str(v.get("requirement", {}).get("qualification", "")))
+
+                if not is_location_eligible(title, "Удалённо (РФ)", f"{qual} {duty}"):
+                    continue
 
                 s_min = v.get("salary_min")
                 s_max = v.get("salary_max")
@@ -507,7 +534,6 @@ def fetch_trudvsem() -> List[Vacancy]:
 
 
 def fetch_remoteok() -> List[Vacancy]:
-    """3. Remote OK (remoteok.com/api) — зарубежный JSON API без ключа."""
     results: List[Vacancy] = []
     try:
         resp = http_session.get(
@@ -524,10 +550,14 @@ def fetch_remoteok() -> List[Vacancy]:
             url = item.get("url", "")
             tags = ", ".join(item.get("tags", []))
             desc = clean_html(item.get("description", ""))
+            loc = item.get("location") or "Worldwide"
+
+            if not is_location_eligible(title, loc, desc):
+                continue
+
             s_min = item.get("salary_min")
             s_max = item.get("salary_max")
             salary_str = f"${s_min} – ${s_max}" if (s_min and s_max) else "Не указана"
-            loc = item.get("location") or "Worldwide"
 
             results.append(
                 Vacancy(
@@ -549,7 +579,6 @@ def fetch_remoteok() -> List[Vacancy]:
 
 
 def fetch_rss_feed(source_name: str, rss_url: str, default_location: str) -> List[Vacancy]:
-    """4. Универсальный парсер RSS-лент (Хабр Карьера, Python.org, We Work Remotely)."""
     results: List[Vacancy] = []
     try:
         resp = http_session.get(rss_url, timeout=REQUEST_TIMEOUT)
@@ -562,6 +591,8 @@ def fetch_rss_feed(source_name: str, rss_url: str, default_location: str) -> Lis
             if not raw_title or not link:
                 continue
             if not is_relevant(raw_title):
+                continue
+            if not is_location_eligible(raw_title, default_location, desc):
                 continue
 
             company = source_name

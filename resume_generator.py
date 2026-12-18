@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 Генератор адаптированного резюме (в Markdown и Word .docx) и сопроводительного письма
-на русском языке под каждую вакансию из файла vacancies_requirements.jsonl.
+под каждую вакансию из файла vacancies_requirements.jsonl.
 
-Поддерживаемые бэкенды LLM:
-- lmstudio (по умолчанию: http://127.0.0.1:1234/v1/chat/completions, модель qwopus3.5-9b-coder-flash-v2)
-- ollama   (http://127.0.0.1:11434/v1/chat/completions)
-- deepseek (https://api.deepseek.com/v1/chat/completions, ключ из DEEPSEEK_API_KEY или deepseek.key)
-- openai   (https://api.openai.com/v1/chat/completions, ключ из OPENAI_API_KEY или openai.key)
+Особенности:
+- Строгий фактчекинг: запрет LLM дописывать технологии, фреймворки и опыт, которых нет в base_resume.md
+- Автоматический выбор языка: русский для РФ/СНГ (Хабр Карьера, HeadHunter, Работа России)
+  и английский для зарубежных площадок (Python.org Jobs, We Work Remotely, Remote OK)
+- Экспорт результата в Markdown (.md) и Word (.docx) с опциональной вставкой фото (photo.jpg/png)
+- Поддержка бэкендов: lmstudio (по умолчанию), ollama, deepseek, openai
 
 Требования:
 - python-docx (установка: uv pip install python-docx)
@@ -35,7 +36,6 @@ import urllib.request
 
 try:
     from docx import Document
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Inches, Pt, RGBColor
 except ImportError:
     print("Ошибка: не установлена библиотека python-docx. Выполните: uv pip install python-docx")
@@ -214,7 +214,7 @@ class LLMClient:
                     f"или создайте файл {cfg['file_key']} в папке скрипта."
                 )
 
-    def generate(self, system_prompt: str, user_prompt: str, temperature: float = 0.3) -> str:
+    def generate(self, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
         payload = json.dumps({
             "model": self.model,
             "messages": [
@@ -242,7 +242,6 @@ class LLMClient:
 # ЭКСПОРТ MARKDOWN В WORD (.DOCX)
 # ==============================================================================
 def _add_formatted_runs(paragraph, text: str) -> None:
-    """Разбирает жирный текст (**...**) внутри абзаца и добавляет форматированные фрагменты."""
     parts = re.split(r"(\*\*.*?\*\*)", text)
     for part in parts:
         if not part:
@@ -255,7 +254,6 @@ def _add_formatted_runs(paragraph, text: str) -> None:
 
 
 def markdown_to_docx(md_text: str, output_path: Path, photo_path: Optional[Path] = None) -> None:
-    """Конвертирует Markdown-текст резюме или письма в аккуратный документ Word (.docx)."""
     doc = Document()
 
     for section in doc.sections:
@@ -279,7 +277,6 @@ def markdown_to_docx(md_text: str, output_path: Path, photo_path: Optional[Path]
         if not line or line == "---":
             continue
 
-        # Главный заголовок (# ФИО)
         if line.startswith("# ") and not line.startswith("## "):
             p = doc.add_paragraph()
             p.paragraph_format.space_before = Pt(0)
@@ -295,7 +292,6 @@ def markdown_to_docx(md_text: str, output_path: Path, photo_path: Optional[Path]
                 p_img.add_run().add_picture(str(photo_path), width=Inches(1.35))
                 photo_inserted = True
 
-        # Заголовок раздела (## РАЗДЕЛ)
         elif line.startswith("## ") and not line.startswith("### "):
             p = doc.add_paragraph()
             p.paragraph_format.space_before = Pt(10)
@@ -306,7 +302,6 @@ def markdown_to_docx(md_text: str, output_path: Path, photo_path: Optional[Path]
             run.font.size = Pt(12)
             run.font.color.rgb = accent_color
 
-        # Подзаголовок (### Место работы / Позиция)
         elif line.startswith("### "):
             p = doc.add_paragraph()
             p.paragraph_format.space_before = Pt(7)
@@ -317,7 +312,6 @@ def markdown_to_docx(md_text: str, output_path: Path, photo_path: Optional[Path]
             run.font.size = Pt(11)
             run.font.color.rgb = sub_color
 
-        # Маркированный список (- или *)
         elif line.startswith("- ") or line.startswith("* "):
             p = doc.add_paragraph(style="List Bullet")
             p.paragraph_format.space_before = Pt(1)
@@ -325,7 +319,6 @@ def markdown_to_docx(md_text: str, output_path: Path, photo_path: Optional[Path]
             p.paragraph_format.line_spacing = 1.15
             _add_formatted_runs(p, line[2:].strip())
 
-        # Обычный абзац
         else:
             p = doc.add_paragraph()
             p.paragraph_format.space_before = Pt(1)
@@ -337,7 +330,7 @@ def markdown_to_docx(md_text: str, output_path: Path, photo_path: Optional[Path]
 
 
 # ==============================================================================
-# СОСТОЯНИЕ, ПРОМПТЫ И TELEGRAM
+# СОСТОЯНИЕ, АВТОВЫБОР ЯЗЫКА И СТРОГИЙ ПРОМПТ
 # ==============================================================================
 def load_processed_uids() -> set:
     if not PROCESSED_STATE_FILE.exists():
@@ -383,32 +376,72 @@ def slugify(text: str, max_len: int = 45) -> str:
     return text[:max_len] or "vacancy"
 
 
-def build_prompts(base_resume: str, vacancy: Dict[str, Any]) -> tuple[str, str]:
+def detect_target_language(vacancy: Dict[str, Any], force_lang: str) -> str:
+    """Определяет язык выходного резюме по площадке (или берёт принудительный из --lang)."""
+    if force_lang in ("ru", "en"):
+        return force_lang
+
+    source = vacancy.get("source", "").lower()
+    en_sources = ("python.org", "we work remotely", "remote ok")
+    if any(src in source for src in en_sources):
+        return "en"
+
+    ru_sources = ("хабр", "headhunter", "работа россии")
+    if any(src in source for src in ru_sources):
+        return "ru"
+
+    title = vacancy.get("title", "")
+    has_cyrillic = bool(re.search(r"[а-яА-ЯёЁ]", title))
+    return "ru" if has_cyrillic else "en"
+
+
+def build_prompts(base_resume: str, vacancy: Dict[str, Any], target_lang: str) -> tuple[str, str]:
+    if target_lang == "en":
+        lang_rule = (
+            "1. LANGUAGE: Write both the tailored resume and the cover letter strictly in professional English "
+            "(the job is from an international board). Translate Russian job titles, degrees, and achievements accurately "
+            "(e.g., 'State Prize of the Udmurt Republic', 'Sberbank Corporate University', 'School 21')."
+        )
+    else:
+        lang_rule = (
+            "1. ЯЗЫК ОТВЕТА: Составь и адаптированное резюме, и сопроводительное письмо СТРОГО НА РУССКОМ ЯЗЫКЕ "
+            "(оставляя в оригинале только названия языков и библиотек из исходного резюме: Python, Pandas, NumPy, LightGBM, SQL, GigaChat)."
+        )
+
     system_prompt = (
-        "Ты — карьерный консультант и технический рекрутер уровня Senior в сфере Data Science, Machine Learning и Python. "
-        "Твоя задача — адаптировать резюме кандидата под конкретную вакансию и написать сильное сопроводительное письмо. "
-        "СТРОГИЕ ПРАВИЛА:\n"
-        "1. ЯЗЫК ОТВЕТА: Всегда составляй и адаптированное резюме, и сопроводительное письмо СТРОГО НА РУССКОМ ЯЗЫКЕ, даже если исходное описание вакансии написано на английском языке (названия технологий и библиотек вроде Python, Pandas, PyTorch, SQL, LLM, FastAPI оставляй на английском).\n"
-        "2. Не выдумывай опыт, компании, даты или технологии, которых нет в исходном резюме.\n"
-        "3. Переставь акценты в «Профессиональном профиле», «Навыках» и «Опыте работы» так, чтобы на первый план вышли релевантные для вакансии компетенции (Python, ML, прогнозное моделирование, LLM/GigaChat, риск-анализ, математика, Computer Vision, SQL).\n"
-        "4. Используй ключевые слова из требований вакансии (в переводе или в оригинальной технической терминологии) там, где они реально соответствуют бэкграунду кандидата.\n"
-        "5. Сохрани все реальные контакты, достижения (Госпремия УР, портфель +15 млрд руб., Школа 21, Сбербанк) и образование.\n"
+        "Ты — строгий карьерный редактор и технический рекрутер в области Data Science и Python. "
+        "Твоя задача — адаптировать резюме кандидата под целевую вакансию и написать сопроводительное письмо БЕЗ ЕДИНОЙ ВЫДУМКИ.\n"
+        "ЖЕЛЕЗНЫЕ ПРАВИЛА (НАРУШЕНИЕ ЗАПРЕЩЕНО):\n"
+        f"{lang_rule}\n"
+        "2. ЗАПРЕТ НА ВЫДУМАННЫЕ ТЕХНОЛОГИИ: Категорически запрещено добавлять в резюме или письмо названия библиотек, "
+        "фреймворков, протоколов и инструментов, которых НЕТ в тексте исходного резюме! "
+        "В частности, НЕЛЬЗЯ приписывать кандидату GraphQL, LangGraph, LangChain, CrewAI, FastAPI, Django, Flask, PyTorch, "
+        "Kafka, Airflow, Docker, Kubernetes, AWS, GCP, pytest или 'опыт построения production AI-агентов', если их нет в исходном резюме.\n"
+        "3. РАЗРЕШЁННЫЙ СТЕК КАНДИДАТА (используй только его): Python (Pandas, NumPy, Matplotlib, Seaborn, LightGBM), "
+        "машинное обучение, прогнозное моделирование, регрессионный анализ, скоринг, сценарное стресс-тестирование, "
+        "Prompt Engineering, интеграция и дообучение LLM (GigaChat), SQL, MS Excel, Computer Vision (распознавание УЗИ-снимков), "
+        "клиент-серверная разработка (Delphi, C, InterBase, FoxPro), управление командами до 20 человек, Agile.\n"
+        "4. КАК АДАПТИРОВАТЬ ЧЕСТНО: Не меняй названия реальных должностей кандидата. Переставь акценты в разделе «Профессиональный профиль» "
+        "и порядок пунктов в навыках и опыте так, чтобы релевантные реальные достижения кандидата (математическое моделирование рисков, "
+        "рост портфеля на +15 млрд руб., Госпремия УР за прогностическое ПО, интеграция LLM GigaChat, обучение в «Школе 21» Сбера) "
+        "находились наверху. Если в вакансии требуется технология, которой нет в базе (например, LangGraph или FastAPI), в письме можно "
+        "честно написать о быстром освоении смежного стека в рамках текущего обучения в «Школе 21», но не выдавать её за прошлый опыт.\n"
+        "5. Сохрани все реальные контакты, даты, места работы и образование.\n"
         "6. Верни ответ строго в формате с двумя разделителями:\n"
         "===RESUME===\n"
-        "<текст адаптированного резюме на русском языке в Markdown>\n"
+        "<текст адаптированного резюме в Markdown>\n"
         "===COVER_LETTER===\n"
-        "<текст сопроводительного письма на русском языке>"
+        "<текст сопроводительного письма>"
     )
 
     user_prompt = (
-        f"### ИСХОДНОЕ РЕЗЮМЕ КАНДИДАТА:\n{base_resume}\n\n"
+        f"### ИСХОДНОЕ РЕЗЮМЕ КАНДИДАТА (ЕДИНСТВЕННЫЙ ИСТОЧНИК ФАКТОВ):\n{base_resume}\n\n"
         f"### ЦЕЛЕВАЯ ВАКАНСИЯ:\n"
         f"- Источник: {vacancy.get('source', '')}\n"
         f"- Должность: {vacancy.get('title', '')}\n"
         f"- Компания: {vacancy.get('company', '')}\n"
         f"- Зарплата: {vacancy.get('salary', '')}\n"
         f"- Локация: {vacancy.get('location', '')}\n"
-        f"- Теги: {vacancy.get('tags', '')}\n"
         f"- Ссылка: {vacancy.get('url', '')}\n"
         f"- Требования:\n{vacancy.get('requirements', '')}\n"
         f"- Полное описание:\n{vacancy.get('description', '')[:3000]}\n"
@@ -456,7 +489,7 @@ def send_tg_notification(summary_text: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Генератор адаптированного резюме (DOCX + MD) и сопроводительного письма на русском языке."
+        description="Генератор адаптированного резюме (DOCX + MD) и сопроводительного письма без выдуманного стека."
     )
     parser.add_argument(
         "--provider",
@@ -475,6 +508,12 @@ def main() -> int:
         type=str,
         default=None,
         help="Свой URL эндпоинта /v1/chat/completions",
+    )
+    parser.add_argument(
+        "--lang",
+        choices=["auto", "ru", "en"],
+        default="auto",
+        help="Язык резюме: auto (ru для РФ, en для зарубежных площадок), ru или en",
     )
     parser.add_argument(
         "--limit",
@@ -511,9 +550,10 @@ def main() -> int:
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     logger.info(
-        "Запуск генерации резюме на русском языке (%s / %s). Вакансий в очереди: %d",
+        "Запуск генерации резюме (%s / %s, язык: %s). Вакансий в очереди: %d",
         client.provider,
         client.model,
+        args.lang,
         len(vacancies),
     )
 
@@ -523,9 +563,10 @@ def main() -> int:
         company = vac.get("company", "Компания")
         source = vac.get("source", "source")
         uid = vac.get("uid", "")
+        target_lang = detect_target_language(vac, args.lang)
 
-        logger.info("[%d/%d] Обработка: %s (%s)", idx, len(vacancies), title, company)
-        sys_prompt, usr_prompt = build_prompts(base_resume, vac)
+        logger.info("[%d/%d] Обработка (%s): %s (%s)", idx, len(vacancies), target_lang.upper(), title, company)
+        sys_prompt, usr_prompt = build_prompts(base_resume, vac, target_lang)
 
         try:
             t0 = time.time()
@@ -534,11 +575,10 @@ def main() -> int:
 
             resume_md, cover_md = parse_llm_output(raw_reply)
             date_prefix = datetime.now().strftime("%Y%m%d_%H%M")
-            folder_name = f"{date_prefix}_{slugify(source, 15)}_{slugify(title, 40)}"
+            folder_name = f"{date_prefix}_{target_lang}_{slugify(source, 15)}_{slugify(title, 35)}"
             vac_dir = OUTPUT_DIR / folder_name
             vac_dir.mkdir(parents=True, exist_ok=True)
 
-            # Сохраняем исходный Markdown и готовые документы Word (.docx)
             (vac_dir / "resume.md").write_text(resume_md + "\n", encoding="utf-8")
             (vac_dir / "cover_letter.md").write_text(cover_md + "\n", encoding="utf-8")
             markdown_to_docx(resume_md, vac_dir / "resume.docx", photo_path=photo_path)
@@ -557,7 +597,7 @@ def main() -> int:
 
             if args.notify_tg:
                 msg = (
-                    f"Готово резюме и письмо под вакансию:\n"
+                    f"Готово резюме ({target_lang.upper()}) под вакансию:\n"
                     f"{title} ({company})\n"
                     f"Ссылка: {vac.get('url', '')}\n\n"
                     f"Сопроводительное письмо:\n{cover_md[:3200]}"
