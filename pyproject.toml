@@ -1,0 +1,10 @@
+[project]
+name = "06-vacancy"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "helainev", email = "polmast2@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = []
