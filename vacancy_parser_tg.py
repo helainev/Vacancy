@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """
-
 Парсер удалённых вакансий (DS, ML, Python) по нескольким источникам:
 - HeadHunter (api.hh.ru)
 - Работа России (opendata.trudvsem.ru)
@@ -10,36 +9,85 @@
 - We Work Remotely (RSS)
 
 Функции:
+- Чтение telegram_bot_token, telegram_chat_id, telegram_url из файла tg.key (3 строки)
+- Режим тестирования отправки в Telegram (--test-tg / --test-msg) без парсинга сайтов
 - Фильтрация по ключевым словам (DS / ML / Python / LLM) и стоп-словам
 - Двойная дедупликация в SQLite (по очищенному URL и SHA-256 хэшу "название + компания")
-- Отправка новых вакансий в Telegram с обработкой лимитов (HTTP 429)
-- Режим тестового прогона (DRY RUN), если не задан TG_BOT_TOKEN
+- Отправка новых вакансий в Telegram через urllib.request с обработкой ошибок и лимитов
+
+python3 vacancy_parser_tg.py --test-tg
+python3 vacancy_parser_tg.py --test-tg --test-msg "Проверка связи с ботом"
 """
 
+import argparse
 import hashlib
 import html
+import json
 import logging
 import os
 import re
 import sqlite3
+import sys
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List
 
 import requests
 
-# ==============================================================================
-# КОНФИГУРАЦИЯ (через переменные окружения или значения по умолчанию)
-# ==============================================================================
-TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
-TG_CHAT_ID = os.getenv("TG_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
-HH_TOKEN = os.getenv("HH_TOKEN", "")  # Опционально: токен приложения hh.ru
 
+# ==============================================================================
+# КОНФИГУРАЦИЯ (чтение из файла tg.key в текущей папке)
+# ==============================================================================
+class Config:
+    def __init__(self, key_file: str = "tg.key"):
+        self.key_file = Path(key_file)
+        self.telegram_bot_token = ""
+        self.telegram_chat_id = ""
+        self.telegram_url = ""
+        self._load_tg_key()
+
+    def _load_tg_key(self) -> None:
+        if not self.key_file.exists():
+            logging.warning(
+                "Файл %s не найден в текущей папке (%s). Запущен режим DRY RUN.",
+                self.key_file,
+                os.getcwd(),
+            )
+            return
+
+        lines = [
+            line.strip()
+            for line in self.key_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if len(lines) < 3:
+            raise ValueError(
+                f"Файл {self.key_file} должен содержать 3 непустые строки: "
+                "1) telegram_bot_token, 2) telegram_chat_id, 3) telegram_url"
+            )
+
+        self.telegram_bot_token = lines[0]
+        self.telegram_chat_id = lines[1]
+        self.telegram_url = lines[2]
+
+        if "{token}" in self.telegram_url:
+            self.telegram_url = self.telegram_url.format(token=self.telegram_bot_token)
+        elif self.telegram_url.rstrip("/").endswith("api.telegram.org"):
+            self.telegram_url = (
+                f"{self.telegram_url.rstrip('/')}/bot{self.telegram_bot_token}/sendMessage"
+            )
+
+
+config = Config("tg.key")
+
+HH_TOKEN = os.getenv("HH_TOKEN", "")
 DB_PATH = os.getenv("VACANCIES_DB_PATH", "vacancies.db")
 REQUEST_TIMEOUT = 15
 
-# Ключевые слова для отбора вакансий (в нижнем регистре)
 INCLUDE_KEYWORDS = (
     "python",
     "data scientist",
@@ -55,7 +103,6 @@ INCLUDE_KEYWORDS = (
     "аналитик данных",
 )
 
-# Стоп-слова для отсева нерелевантных позиций
 EXCLUDE_KEYWORDS = (
     "преподаватель",
     "репетитор",
@@ -93,7 +140,6 @@ class Vacancy:
 
     @property
     def uid(self) -> str:
-        """Уникальный хэш по нормализованному названию и компании."""
         norm_key = f"{self.title.strip().lower()}|{self.company.strip().lower()}"
         return hashlib.sha256(norm_key.encode("utf-8")).hexdigest()
 
@@ -152,6 +198,63 @@ class VacancyStorage:
 
     def close(self) -> None:
         self.conn.close()
+
+
+# ==============================================================================
+# ОТПРАВЩИК В TELEGRAM
+# ==============================================================================
+class TelegramNotifier:
+    def send_telegram_message(self, message: str) -> str:
+        if not config.telegram_url or not config.telegram_chat_id:
+            logger.info("[DRY RUN] %s", message.replace("\n", " | "))
+            return '{"ok": true, "dry_run": true}'
+
+        logging.debug("Sending message to Telegram: %s", message)
+        payload = json.dumps({
+            "chat_id": config.telegram_chat_id,
+            "text": message,
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            config.telegram_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+            return response.read().decode("utf-8")
+
+    def notify_vacancy(self, vacancy: Vacancy) -> bool:
+        message = (
+            f"[{vacancy.source}] {vacancy.title}\n"
+            f"Компания: {vacancy.company}\n"
+            f"Зарплата: {vacancy.salary}\n"
+            f"Локация: {vacancy.location}\n"
+            f"Ссылка: {vacancy.url}"
+        )
+        try:
+            self.send_telegram_message(message)
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                retry_after = 5
+                try:
+                    body = json.loads(exc.read().decode("utf-8"))
+                    retry_after = body.get("parameters", {}).get("retry_after", 5)
+                except Exception:
+                    pass
+                logger.warning("Telegram rate limit (429), ждём %s сек...", retry_after)
+                time.sleep(retry_after)
+                try:
+                    self.send_telegram_message(message)
+                    return True
+                except Exception as retry_exc:
+                    logger.error("Повторная отправка в Telegram не удалась: %s", retry_exc)
+                    return False
+            logger.error("HTTP ошибка Telegram (%s): %s", exc.code, exc.reason)
+            return False
+        except Exception as exc:
+            logger.error("Не удалось отправить сообщение в Telegram: %s", exc)
+            return False
 
 
 # ==============================================================================
@@ -285,7 +388,7 @@ def fetch_remoteok() -> List[Vacancy]:
         )
         resp.raise_for_status()
         data = resp.json()
-        for item in data[1:]:  # первый элемент в API — юридическое уведомление
+        for item in data[1:]:
             title = item.get("position", "")
             tags = " ".join(item.get("tags", []))
             if not is_relevant(title, tags):
@@ -349,52 +452,31 @@ def fetch_rss_feed(source_name: str, rss_url: str, default_location: str) -> Lis
 
 
 # ==============================================================================
-# ОТПРАВКА В TELEGRAM
+# РЕЖИМ ТЕСТИРОВАНИЯ TELEGRAM И ОСНОВНОЙ ПАЙПЛАЙН
 # ==============================================================================
-def send_telegram_message(vacancy: Vacancy) -> bool:
-    if not TG_BOT_TOKEN or TG_BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
-        logger.info(
-            "[DRY RUN] %s | %s (%s) -> %s",
-            vacancy.source,
-            vacancy.title,
-            vacancy.company,
-            vacancy.url,
-        )
-        return True
+def run_telegram_test(custom_message: str) -> int:
+    logger.info("Запуск режима тестирования Telegram (без парсинга сайтов)...")
+    if not config.telegram_url or not config.telegram_chat_id:
+        logger.error("Файл tg.key не загружен или пуст. Проверьте наличие файла в текущей папке.")
+        return 1
 
-    api_url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    text = (
-        f"<b>[{html.escape(vacancy.source)}]</b> {html.escape(vacancy.title)}\n"
-        f"🏢 <b>Компания:</b> {html.escape(vacancy.company)}\n"
-        f"💰 <b>Зарплата:</b> {html.escape(vacancy.salary)}\n"
-        f"🌍 <b>Локация:</b> {html.escape(vacancy.location)}\n"
-        f"🔗 <a href=\"{html.escape(vacancy.url)}\">Открыть вакансию</a>"
-    )
-    payload = {
-        "chat_id": TG_CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
+    notifier = TelegramNotifier()
     try:
-        resp = requests.post(api_url, json=payload, timeout=REQUEST_TIMEOUT)
-        if resp.status_code == 429:
-            retry_after = resp.json().get("parameters", {}).get("retry_after", 5)
-            logger.warning("Telegram rate limit, ждём %s сек...", retry_after)
-            time.sleep(retry_after)
-            resp = requests.post(api_url, json=payload, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        return True
+        response_text = notifier.send_telegram_message(custom_message)
+        logger.info("Успешно! Ответ Telegram API: %s", response_text)
+        return 0
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        logger.error("Ошибка HTTP %s (%s): %s", exc.code, exc.reason, error_body)
+        return 1
     except Exception as exc:
-        logger.error("Не удалось отправить сообщение в Telegram: %s", exc)
-        return False
+        logger.error("Ошибка при отправке тестового сообщения: %s", exc)
+        return 1
 
 
-# ==============================================================================
-# ОСНОВНОЙ ПАЙПЛАЙН
-# ==============================================================================
 def run_pipeline() -> None:
     storage = VacancyStorage(DB_PATH)
+    notifier = TelegramNotifier()
     all_vacancies: List[Vacancy] = []
 
     logger.info("Запуск сбора вакансий...")
@@ -433,7 +515,7 @@ def run_pipeline() -> None:
     for vac in all_vacancies:
         if not storage.is_new(vac):
             continue
-        if send_telegram_message(vac):
+        if notifier.notify_vacancy(vac):
             storage.mark_seen(vac)
             new_count += 1
             time.sleep(0.5)
@@ -442,5 +524,27 @@ def run_pipeline() -> None:
     logger.info("Готово. Отправлено новых уникальных вакансий: %d", new_count)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Парсер удалённых вакансий DS/ML/Python с отправкой в Telegram."
+    )
+    parser.add_argument(
+        "--test-tg",
+        action="store_true",
+        help="Режим тестирования: отправить одно тестовое сообщение в Telegram и выйти.",
+    )
+    parser.add_argument(
+        "--test-msg",
+        type=str,
+        default="Тестовое сообщение от парсера вакансий: связь с Telegram работает!",
+        help="Свой текст для тестового сообщения (используется вместе с --test-tg).",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
+    if args.test_tg:
+        sys.exit(run_telegram_test(args.test_msg))
     run_pipeline()
+
